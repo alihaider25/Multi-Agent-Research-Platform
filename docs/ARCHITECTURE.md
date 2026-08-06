@@ -19,9 +19,9 @@ reports from a natural-language request.
 | Backend API | FastAPI (Python 3.14), Pydantic v2, async SQLAlchemy 2.0 |
 | Agent orchestration | LangGraph (`interrupt`/`Command(resume=...)` for human-in-the-loop), OpenRouter for LLM calls via the `openai` SDK |
 | Web search | `ddgs` (DuckDuckGo search) — free, no API key |
-| Database | MySQL/MariaDB, local dev on port **3307**, `aiomysql` driver |
-| Real-time | WebSocket per run (`/ws/research/{id}`), FastAPI |
-| Deployment | Local dev only so far — no Docker/CI yet |
+| Database | MySQL locally (port **3307**, `aiomysql`) / Postgres in production (Render, `asyncpg`) — same SQLAlchemy models work against both |
+| Real-time | Polling (`GET /api/research/{id}` every 2s while a run is in progress) — see Phase 3c for why this replaced WebSocket |
+| Deployment | Vercel (frontend) + Render (backend + Postgres), both free tier |
 
 ## Phase roadmap
 
@@ -63,11 +63,50 @@ reports from a natural-language request.
   routes. Verified end-to-end: register → empty dashboard → full real
   research run tied to that account → sign out → sign back in → run still
   there → a second account cannot see the first account's data.
-- **Phase 3b (not started):** Alembic migrations (currently
-  `Base.metadata.create_all()` on startup — fine for a single-dev local DB,
-  not for production, and already required one manual `ALTER TABLE` for the
-  Phase 3a `user_id` column), Docker/deployment, password reset / email
-  verification.
+- **Phase 3b (done):** Real-time updates via WebSocket, then two more
+  usability fixes verified end-to-end: checkpoint dialogs now show and let
+  you **edit** the actual plan/comparison content before approving (the
+  edit really does change what the Researcher/Report Writer do next — it
+  feeds back into the paused LangGraph state via `Command(resume=...)`, not
+  just a display value); and the final report's "Evidence References"
+  section is now built deterministically from the Researcher's real URLs
+  rather than left to the LLM, which had been hallucinating a
+  plausible-sounding list. Export/PDF buttons work: Export downloads the full report as real
+  Markdown, PDF opens a dedicated print view (browser "Save as PDF") with
+  the app chrome hidden.
+- **Phase 3c (done):** Deployment prep. Two of the platforms evaluated for
+  hosting the backend (Railway, Fly.io) no longer have a real free tier in
+  2026; Render does, but only on paid plans for WebSocket and only with
+  managed Postgres (not MySQL). Chose that path anyway to stay free:
+  - **WebSocket → polling.** Deleted `app/routes/ws.py`,
+    `app/ws_manager.py`, and every `ws_manager.broadcast(...)` call in
+    `db_ops.py` (the DB writes stayed, only the broadcast half was
+    removed). Frontend: deleted `lib/api/wsClient.ts`; a `setInterval` in
+    `ResearchRunView.tsx` now calls the existing `researchClient.fetchRun`
+    every 2s while a run is `in-progress`. No new state shape needed — this
+    is the same `hydrateRun(run)` full-snapshot replace the WS handler used
+    to feed live. `approveCheckpoint` went back to hydrating from its own
+    response (the "don't hydrate, WS might have newer state" race noted in
+    the code no longer applies with no WS to race against).
+  - **MySQL → Postgres, without touching local dev.** Every model already
+    used portable SQLAlchemy types; the only MySQL-specific line in the
+    backend was `connect_args={"charset": "utf8mb4"}` in `app/core/db.py`
+    (added earlier to fix real mojibake). Made it conditional on the
+    `DATABASE_URL` scheme, added `asyncpg` alongside the existing
+    `aiomysql`, and added `Settings.normalized_database_url` in
+    `app/core/config.py` to rewrite the plain `postgres://`/`postgresql://`
+    connection string Render hands out into the `postgresql+asyncpg://`
+    form SQLAlchemy's async engine needs. Local `apps/api/.env` is
+    untouched — dev still runs on the same local MySQL as before.
+  - `render.yaml` at the repo root — a Render "Blueprint" defining the web
+    service (root `apps/api`) and a Postgres database together, so standing
+    up the backend is "point Render at the repo" rather than manual form
+    fields. Secrets (`OPENROUTER_API_KEY`, `TAVILY_API_KEY`, `SECRET_KEY`)
+    are marked `sync: false` — Render prompts for them at deploy time,
+    never committed.
+  - Git repo initialized at the project root (there wasn't one before);
+    root `.gitignore` excludes both `.env` files, `.venv/`, `node_modules/`,
+    `.next/` — only the safe `.env.example` templates are committed.
 - **Phase 4 (not started):** Production hardening — rate limiting,
   observability (structured logs, tracing), real per-model cost tracking,
   a persistent LangGraph checkpointer (currently `MemorySaver`, so an
@@ -81,27 +120,26 @@ apps/api/
   app/
     main.py                FastAPI app: CORS, router mounting, startup create_all()
     core/
-      config.py             pydantic-settings: DATABASE_URL, OPENROUTER_API_KEY, OPENROUTER_MODEL, CORS_ORIGINS, SECRET_KEY
-      db.py                 async engine/session factory, Base
+      config.py             pydantic-settings: DATABASE_URL, OPENROUTER_API_KEY, TAVILY_API_KEY, OPENROUTER_MODEL, CORS_ORIGINS, SECRET_KEY; normalized_database_url rewrites Render's postgres:// into postgresql+asyncpg://
+      db.py                 async engine/session factory, Base — MySQL utf8mb4 connect_arg only applied when the URL scheme is mysql
       security.py            password hashing (stdlib PBKDF2) + JWT create/decode (PyJWT, HS256)
-    deps.py                   get_current_user FastAPI dependency; get_user_from_token() reused by the WS route
-    models.py                SQLAlchemy models: User, ResearchRun (now with user_id), AgentState, LogEntry, Checkpoint, EvidenceItem
+    deps.py                   get_current_user FastAPI dependency
+    models.py                SQLAlchemy models: User, ResearchRun (with user_id), AgentState, LogEntry, Checkpoint (with payload for editable review content), EvidenceItem
     schemas.py                Request schemas + serialize_run() — hand-serializes to the exact camelCase shape lib/types.ts expects
-    ws_manager.py             per-run_id WebSocket connections + broadcast(run_id, event)
     routes/
       auth.py                  POST /api/auth/register, POST /api/auth/login, GET /api/auth/me
-      research.py             POST/GET /api/research, GET /api/research/{id}, POST .../checkpoints/{id}/approve — all require auth, scoped to current_user
-      ws.py                    WS /ws/research/{id} — auth via ?token=, verifies the run belongs to that user
+      research.py             POST/GET /api/research, GET /api/research/{id}, POST .../checkpoints/{id}/approve (accepts an edited payload) — all require auth, scoped to current_user
     agents/
       state.py                 LangGraph state TypedDict
       prompts.py                system prompts per agent role (JSON-only responses)
       llm.py                    AsyncOpenAI client pointed at OpenRouter + JSON-safe completion helper
-      tools.py                   ddgs web search wrapper (asyncio.to_thread)
-      graph.py                   StateGraph: supervisor -> checkpoint_1 -> researcher -> analyst -> critic (in-node revision loop) -> checkpoint_2 -> report_writer
-      db_ops.py                  every DB write pairs with a ws_manager.broadcast — REST GET and the live socket never disagree
+      tools.py                   Tavily web search wrapper (asyncio.to_thread)
+      graph.py                   StateGraph: supervisor -> checkpoint_1 -> researcher -> analyst -> critic (in-node revision loop) -> checkpoint_2 -> report_writer; checkpoint nodes read an edited payload back out of Command(resume=...) and fold it into state
+      db_ops.py                  every DB write for a run; polled by the frontend rather than broadcast
       runner.py                  start_run() / resume_run(), wraps ainvoke with error handling that always marks the run "error" on failure
   seed.py                       inserts demo completed runs (same 4 examples the Phase 1 frontend used to seed locally)
-  requirements.txt, .env (gitignored, holds OPENROUTER_API_KEY), .env.example
+  requirements.txt, .env (gitignored, holds the real secrets), .env.example
+render.yaml                     Render Blueprint (repo root) — web service + Postgres DB together
 ```
 
 Human-in-the-loop uses LangGraph's native `interrupt()` inside two dedicated
@@ -114,11 +152,13 @@ to resume exactly where it paused.
 
 - `POST /api/research {query}` → creates the run, kicks off the graph as a
   background `asyncio` task, returns the initial snapshot.
-- `GET /api/research` / `GET /api/research/{id}` → list / full detail.
-- `POST /api/research/{id}/checkpoints/{checkpoint_id}/approve` → marks
-  approved, resumes the graph.
-- `WS /ws/research/{id}` → streams `{type, payload}` events: `log`,
-  `agent_status`, `metrics`, `checkpoint`, `report`, `run_status`.
+- `GET /api/research` / `GET /api/research/{id}` → list / full detail —
+  `GET /api/research/{id}` is also what the frontend polls every 2s while a
+  run is in progress.
+- `POST /api/research/{id}/checkpoints/{checkpoint_id}/approve {payload?}` →
+  marks approved; if `payload` is present (the human edited the plan/
+  comparison in the review dialog) it's persisted and fed back into the
+  resumed graph via `Command(resume={"payload": ...})`.
 
 ## Frontend integration (`apps/web`)
 
@@ -132,21 +172,18 @@ to resume exactly where it paused.
   `Sidebar`; everywhere else it waits for the auth store to hydrate, then
   redirects to `/login` if there's no user.
 - `lib/api/researchClient.ts` is the only place that talks to the research/
-  knowledge-base/data-sources backend.
-  `startRun` does `POST` then hydrates the store and opens the WebSocket.
-  `approveCheckpoint` does an **optimistic local store update** and fires the
-  `POST`, deliberately *not* hydrating from that response — the resume runs
-  as a background task and streams its own events over the socket, so
-  hydrating from the (possibly stale-by-then) HTTP response risked
-  overwriting newer WS-delivered state with an older snapshot. This was a
-  real race condition hit and fixed during Phase 2 verification.
-- `lib/api/wsClient.ts` dispatches incoming WS events to the existing
-  Zustand store actions (`appendLog`, `updateAgentStatus`, `updateMetrics`,
-  etc.) — no new state shape was needed.
+  knowledge-base/data-sources backend. `startRun`/`fetchRun`/
+  `approveCheckpoint` all hydrate the Zustand store (`hydrateRun`) straight
+  from each response.
+- `components/pages/ResearchRunView.tsx` polls `researchClient.fetchRun`
+  every 2s (via `setInterval` in a `useEffect`) while `run.status ===
+  "in-progress"`, stopping once the run completes or errors — this is what
+  replaced the WebSocket (see Phase 3c).
 - `components/StoreHydration.tsx` fetches `GET /api/research` on mount to
   populate the dashboard/projects list from the real backend instead of the
   old local seed data.
-- `NEXT_PUBLIC_API_URL` in `.env.local` (defaults to `http://localhost:8000`).
+- `NEXT_PUBLIC_API_URL` in `.env.local` — `http://localhost:8000` for local
+  dev, the Render URL in production (set as a Vercel env var, not committed).
 
 ## Running it locally
 
@@ -166,13 +203,50 @@ npm run dev
 
 MySQL must be running locally on port 3307 with a database named
 `ai_research_os` (created once via `CREATE DATABASE ai_research_os`).
+`DATABASE_URL` in `apps/api/.env` stays a `mysql+aiomysql://...` URL for
+local dev — production uses Postgres instead (see Deployment below), and
+`app/core/db.py`/`config.py` handle both without any code changes needed
+between them.
 
-## Known limitations (intentional, for a local dev build)
+## Deployment
 
-- Single implicit user, no auth.
-- `MemorySaver` checkpointer — in-flight runs don't survive an API restart.
-- `OPENROUTER_MODEL` defaults to a free-tier model (rate-limited, ~20
-  req/min) rather than a paid model — swap in `.env` once the account has
-  credits.
-- No Alembic migrations; schema changes require dropping/recreating tables
-  in dev.
+Frontend on **Vercel** (root directory `apps/web`, free), backend + database
+on **Render** via the `render.yaml` Blueprint at the repo root (root
+directory `apps/api`, free — the plan that led to WebSocket → polling and
+MySQL → Postgres in Phase 3c).
+
+Setup (one-time, done from each platform's dashboard — not scriptable from
+here since both require the user's own account):
+
+1. Push this repo to GitHub.
+2. **Render** → New → Blueprint → point at the repo. It reads `render.yaml`
+   and creates the web service + Postgres DB together. Fill in the three
+   `sync: false` secrets when prompted: `OPENROUTER_API_KEY`,
+   `TAVILY_API_KEY`, `SECRET_KEY` (any random string — generate one with
+   `python -c "import secrets; print(secrets.token_hex(32))"`, same as the
+   local one). `DATABASE_URL` is wired automatically from the Blueprint's
+   Postgres database.
+3. **Vercel** → New Project → import the same repo → set root directory to
+   `apps/web` → add env var `NEXT_PUBLIC_API_URL` = the Render service URL
+   from step 2.
+4. Back on Render, update the `CORS_ORIGINS` env var from the `render.yaml`
+   default (`http://localhost:3000`) to the real Vercel URL from step 3, and
+   redeploy.
+
+## Known limitations (intentional, for a free-tier deploy)
+
+- Single free-tier Render web service spins down after ~15 minutes idle and
+  cold-starts (30–60s) on the next request — same category of limitation as
+  the `MemorySaver` checkpointer below, unlikely to bite at this app's scale
+  (runs finish in 1–3 minutes) but real.
+- `MemorySaver` checkpointer — in-flight runs don't survive an API restart
+  (a Render cold-start counts as a restart).
+- `OPENROUTER_MODEL` defaults to a free-tier model (rate-limited — as low
+  as 50 requests/day without any credits on the account) rather than a paid
+  model — swap in `.env`/Render's dashboard once the account has credits.
+- No Alembic migrations. `create_all()` only creates *missing* tables, so
+  the fresh Render Postgres gets the full current schema on first boot for
+  free — but any *future* model change will need the same kind of manual
+  `ALTER TABLE` this project has already needed twice locally (`user_id` on
+  `research_runs`, `payload` on `checkpoints`).
+- No password reset / email verification yet.
