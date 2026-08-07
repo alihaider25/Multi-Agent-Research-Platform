@@ -99,7 +99,7 @@ class EvidenceItem(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     run_id: Mapped[str] = mapped_column(ForeignKey("research_runs.id"))
-    source: Mapped[str] = mapped_column(String(256))
+    source: Mapped[str] = mapped_column(Text)
     title: Mapped[str] = mapped_column(String(512))
     snippet: Mapped[str] = mapped_column(Text)
 
